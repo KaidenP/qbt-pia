@@ -1,0 +1,16 @@
+# qBittorrent with automatic PIA port-forward integration
+#
+# Extends the linuxserver/qbittorrent base image with a port-sync
+# entrypoint that automatically requests a forwarded port from the
+# pia-wg API and writes it into the qBittorrent config before launch.
+#
+# To use, share the pia-wg network namespace:
+#   network_mode: "service:pia-wg"
+
+FROM lscr.io/linuxserver/qbittorrent:latest
+
+COPY scripts/qb-port-sync.sh /usr/local/bin/qb-port-sync.sh
+
+# Override the s6 init with our wrapper that sets up the port
+# and then exec's back to /init
+ENTRYPOINT ["/usr/local/bin/qb-port-sync.sh"]

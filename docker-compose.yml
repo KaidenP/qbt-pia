@@ -1,0 +1,62 @@
+version: "3.9"
+
+services:
+  # ── VPN Gateway ──────────────────────────────────────────────────────
+  # Establishes WireGuard tunnel to PIA, provides HTTP API for port
+  # forwarding, kill switch, health monitoring, and recovery.
+  pia-wg:
+    build:
+      context: ./pia-wg
+      dockerfile: Dockerfile
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    devices:
+      - /dev/net/tun
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    volumes:
+      - /lib/modules:/lib/modules:ro
+    environment:
+      # Authentication (use one of these methods):
+      #   1. PIA_USERNAME + PIA_PASSWORD    — login each time
+      #   2. PIA_TOKEN                       — pre-obtained token (24h expiry)
+      #   3. PIA_DIP_TOKEN + PIA_TOKEN       — dedicated IP (also needs PIA_TOKEN
+      #      or PIA_USERNAME/PIA_PASSWORD to resolve the DIP)
+      PIA_USERNAME: "${PIA_USERNAME}"
+      PIA_PASSWORD: "${PIA_PASSWORD}"
+      PIA_TOKEN: "${PIA_TOKEN}"
+      PIA_DIP_TOKEN: "${PIA_DIP_TOKEN}"
+      PIA_REGION: "${PIA_REGION:-}"
+      PIA_ENABLE_PORT_FORWARDING: "${PIA_ENABLE_PORT_FORWARDING:-true}"
+      PIA_DNS: "${PIA_DNS:-true}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      API_PORT: "${PIA_API_PORT:-8080}"
+    restart: on-failure:3
+    
+    ports:
+      - "${QB_WEBUI_PORT:-8081}:8090"       # qBittorrent Web UI → host :8081
+
+  # ── Consumer: qBittorrent ───────────────────────────────────────────
+  # Shares the pia-wg network namespace so all traffic goes through the
+  # VPN. The custom entrypoint auto-configures the forwarded port
+  # from pia-wg into qBittorrent's settings before starting it.
+  qbittorrent:
+    build:
+      context: .
+      dockerfile: Dockerfile.qbittorrent
+    network_mode: "service:pia-wg"
+    depends_on:
+      pia-wg:
+        condition: service_healthy
+    volumes:
+      - ./data/qbittorrent/config:/config
+      - ./data/downloads:/downloads
+    environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      WEBUI_PORT: 8090                      # Avoid conflict with pia-wg API on :8080
+      TZ: "${TZ:-UTC}"
+      PIA_API_URL: "${PIA_API_URL:-http://127.0.0.1:8080}"
+      CLIENT_NAME: "${CLIENT_NAME:-qbittorrent}"
+    restart: unless-stopped
