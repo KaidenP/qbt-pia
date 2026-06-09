@@ -16,11 +16,16 @@ const (
 	iface     = "pia"
 )
 
+var (
+	dockerBridges = []string{"docker0", "br-"}
+	privateRanges = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+)
+
 // Manager installs and removes iptables rules for the VPN kill switch.
 type Manager struct {
-	logger      *slog.Logger
-	wgEndpoint  string
-	wgPort      int
+	logger     *slog.Logger
+	wgEndpoint string
+	wgPort     int
 }
 
 // NewManager creates a new firewall manager.
@@ -37,96 +42,69 @@ func (m *Manager) SetWGEndpoint(endpoint string, port int) {
 }
 
 // Install creates the kill switch iptables rules.
-// Rules are applied in a custom chain for easy cleanup.
+// Rules are applied atomically using iptables-save/restore.
 func (m *Manager) Install() error {
 	m.logger.Info("installing kill switch iptables rules")
 
-	// Create a custom chain
-	if err := runIPTables("-N", chainName); err != nil {
-		// Chain may already exist
-		m.logger.Debug("chain may already exist", "error", err)
+	save, err := runIPTablesSave()
+	if err != nil {
+		return fmt.Errorf("save current rules: %w", err)
 	}
 
-	// Flush the chain first
-	_ = runIPTables("-F", chainName)
-
-	// Allow loopback
-	if err := runIPTables("-A", chainName, "-i", "lo", "-j", "ACCEPT"); err != nil {
-		return fmt.Errorf("add loopback input rule: %w", err)
-	}
-	if err := runIPTables("-A", chainName, "-o", "lo", "-j", "ACCEPT"); err != nil {
-		return fmt.Errorf("add loopback output rule: %w", err)
-	}
-
-	// Allow established/related connections
-	if err := runIPTables("-A", chainName, "-m", "conntrack",
-		"--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"); err != nil {
-		return fmt.Errorf("add conntrack rule: %w", err)
-	}
-
-	// Allow outbound to WireGuard server endpoint
-	if m.wgEndpoint != "" && m.wgPort > 0 {
-		rule := fmt.Sprintf("-A %s -d %s -p udp --dport %d -j ACCEPT",
-			chainName, m.wgEndpoint, m.wgPort)
-		if err := runIPTables(strings.Fields(rule)...); err != nil {
-			return fmt.Errorf("add WG endpoint rule: %w", err)
+	var sb strings.Builder
+	inFilter := false
+	for _, line := range strings.Split(save, "\n") {
+		switch {
+		case line == "*filter":
+			inFilter = true
+			sb.WriteString(line + "\n")
+		case inFilter && line == "COMMIT":
+			m.writeNewRules(&sb)
+			sb.WriteString(line + "\n")
+			inFilter = false
+		case inFilter && strings.Contains(line, chainName):
+			continue
+		default:
+			sb.WriteString(line + "\n")
 		}
-	}
-
-	// Allow traffic through WireGuard interface
-	if err := runIPTables("-A", chainName, "-o", iface, "-j", "ACCEPT"); err != nil {
-		return fmt.Errorf("add WG iface output rule: %w", err)
-	}
-
-	// Allow traffic from WireGuard interface (responses)
-	if err := runIPTables("-A", chainName, "-i", iface, "-j", "ACCEPT"); err != nil {
-		return fmt.Errorf("add WG iface input rule: %w", err)
-	}
-
-	// Allow Docker bridge network for internal DNS resolution (127.0.0.11)
-	// Docker bridge is usually docker0, but detect it
-	dockerBridges := []string{"docker0", "br-"}
-	for _, br := range dockerBridges {
-		if bridgeExists(br) {
-			if err := runIPTables("-A", chainName, "-i", br, "-j", "ACCEPT"); err != nil {
-				m.logger.Warn("failed to add docker bridge input rule", "bridge", br, "error", err)
-			}
-			if err := runIPTables("-A", chainName, "-o", br, "-j", "ACCEPT"); err != nil {
-				m.logger.Warn("failed to add docker bridge output rule", "bridge", br, "error", err)
-			}
-		}
-	}
-
-	// Allow RFC1918 private address ranges for LAN access
-	privateRanges := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
-	for _, cidr := range privateRanges {
-		if err := runIPTables("-A", chainName, "-d", cidr, "-j", "ACCEPT"); err != nil {
-			return fmt.Errorf("add private range rule %s: %w", cidr, err)
-		}
-	}
-
-	// Wire the custom chain into INPUT and OUTPUT (append to ensure we're last)
-	// First, remove any existing jump rules to our chain to avoid duplicates
-	_ = runIPTables("-D", "INPUT", "-j", chainName)
-	_ = runIPTables("-D", "OUTPUT", "-j", chainName)
-
-	// Append default-jump to our chain at the end of the built-in chains
-	if err := runIPTables("-A", "OUTPUT", "-j", chainName); err != nil {
-		return fmt.Errorf("add OUTPUT chain jump: %w", err)
-	}
-
-	// Also apply DROP default policy to prevent leaks through other chains
-	// Set the default policy on OUTPUT to DROP as a safety net
-	// Note: We append and let our chain ACCEPT allowed traffic; anything
-	// that falls through hits the built-in default (ACCEPT) — but our chain
-	// ending with a DROP would block what our rules don't cover.
-	// Instead, append a DROP at the end of our custom chain.
-	if err := runIPTables("-A", chainName, "-j", "DROP"); err != nil {
-		return fmt.Errorf("add default drop rule: %w", err)
 	}
 
 	m.logger.Info("kill switch installed successfully")
-	return nil
+	return runIPTablesRestore(sb.String())
+}
+
+func (m *Manager) writeNewRules(sb *strings.Builder) {
+	w := func(format string, args ...any) {
+		sb.WriteString(fmt.Sprintf(format, args...))
+		sb.WriteByte('\n')
+	}
+
+	w(":%s - [0:0]", chainName)
+	w("-A %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT", chainName)
+	w("-A %s -i lo -j ACCEPT", chainName)
+	w("-A %s -o lo -j ACCEPT", chainName)
+
+	if m.wgEndpoint != "" && m.wgPort > 0 {
+		w("-A %s -d %s -j ACCEPT", chainName, m.wgEndpoint)
+		w("-A %s -s %s -j ACCEPT", chainName, m.wgEndpoint)
+	}
+
+	w("-A %s -o %s -j ACCEPT", chainName, iface)
+	w("-A %s -i %s -j ACCEPT", chainName, iface)
+
+	for _, br := range dockerBridges {
+		if bridgeExists(br) {
+			w("-A %s -i %s -j ACCEPT", chainName, br)
+			w("-A %s -o %s -j ACCEPT", chainName, br)
+		}
+	}
+
+	for _, cidr := range privateRanges {
+		w("-A %s -d %s -j ACCEPT", chainName, cidr)
+	}
+
+	w("-A OUTPUT -j %s", chainName)
+	w("-A %s -j DROP", chainName)
 }
 
 // Remove flushes and removes the custom iptables chain.
@@ -158,6 +136,27 @@ func runIPTables(args ...string) error {
 	cmd := exec.Command("iptables", args...)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("iptables %s: %s: %w", strings.Join(args, " "),
+			strings.TrimSpace(string(output)), err)
+	}
+	return nil
+}
+
+// runIPTablesSave returns the current iptables ruleset.
+func runIPTablesSave() (string, error) {
+	cmd := exec.Command("iptables-save")
+	output, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("iptables-save: %w", err)
+	}
+	return string(output), nil
+}
+
+// runIPTablesRestore applies iptables rules atomically.
+func runIPTablesRestore(rules string) error {
+	cmd := exec.Command("iptables-restore")
+	cmd.Stdin = strings.NewReader(rules)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("iptables-restore: %s: %w",
 			strings.TrimSpace(string(output)), err)
 	}
 	return nil

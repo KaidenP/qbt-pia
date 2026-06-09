@@ -88,13 +88,14 @@ func (m *Manager) WriteConfig(peerIP, privKey, serverKey, serverIP string, serve
 
 	config := fmt.Sprintf(`[Interface]
 PrivateKey = %s
+Address = %s
 
 [Peer]
 PersistentKeepalive = 25
 PublicKey = %s
 AllowedIPs = 0.0.0.0/0
 Endpoint = %s:%d
-`, privKey, serverKey, serverIP, serverPort)
+`, privKey, peerIP, serverKey, serverIP, serverPort)
 
 	// Ensure the directory exists
 	configDir := "/etc/wireguard"
@@ -119,64 +120,15 @@ Endpoint = %s:%d
 	return nil
 }
 
-// Up brings up the WireGuard interface using individual commands
-// (equivalent to wg-quick up but without the sysctl call that
-// fails in container environments with read-only /proc/sys).
+// Up brings up the WireGuard interface using wg-quick.
+// wg-quick handles fwmark, address, routing rules, and MTU in the
+// correct order (fwmark set before interface up), which matches the
+// proven pia-old approach.
 func (m *Manager) Up() error {
-	m.logger.Info("bringing up WireGuard interface", "interface", interfaceName)
+	m.logger.Info("bringing up WireGuard interface with wg-quick", "interface", interfaceName)
 
-	// Step 1: Create the WireGuard interface
-	if _, err := execCmd("ip", "link", "add", interfaceName, "type", "wireguard"); err != nil {
-		return fmt.Errorf("create wireguard interface: %w", err)
-	}
-
-	// Step 2: Apply configuration from the config file
-	if _, err := execCmd("wg", "setconf", interfaceName, configPath); err != nil {
-		// Clean up on failure
-		execCmd("ip", "link", "delete", interfaceName)
-		return fmt.Errorf("wg setconf: %w", err)
-	}
-
-	// Step 3: Retrieve peer IP from the config file to assign the address
-	// The Address line is in the [Interface] section
-	peerIP := m.state.PeerIP
-
-	// Step 4: Assign address, bring up, set MTU
-	if _, err := execCmd("ip", "-4", "address", "add", peerIP, "dev", interfaceName); err != nil {
-		execCmd("ip", "link", "delete", interfaceName)
-		return fmt.Errorf("assign address: %w", err)
-	}
-
-	if _, err := execCmd("ip", "link", "set", "mtu", "1420", "up", "dev", interfaceName); err != nil {
-		execCmd("ip", "link", "delete", interfaceName)
-		return fmt.Errorf("set link up: %w", err)
-	}
-
-	// Step 5: Set fwmark for routing policy
-	if _, err := execCmd("wg", "set", interfaceName, "fwmark", "51820"); err != nil {
-		m.logger.Warn("setting fwmark failed (non-fatal)", "error", err)
-	}
-
-	// Step 6: Set up routing policy — route all traffic through the tunnel
-	if _, err := execCmd("ip", "-4", "route", "add", "0.0.0.0/0", "dev", interfaceName, "table", "51820"); err != nil {
-		execCmd("wg", "set", interfaceName, "fwmark", "0")
-		execCmd("ip", "link", "delete", interfaceName)
-		return fmt.Errorf("add route table: %w", err)
-	}
-
-	if _, err := execCmd("ip", "-4", "rule", "add", "not", "fwmark", "51820", "table", "51820"); err != nil {
-		execCmd("ip", "-4", "route", "del", "0.0.0.0/0", "dev", interfaceName, "table", "51820")
-		execCmd("wg", "set", interfaceName, "fwmark", "0")
-		execCmd("ip", "link", "delete", interfaceName)
-		return fmt.Errorf("add policy rule: %w", err)
-	}
-
-	if _, err := execCmd("ip", "-4", "rule", "add", "table", "main", "suppress_prefixlength", "0"); err != nil {
-		execCmd("ip", "-4", "rule", "del", "not", "fwmark", "51820", "table", "51820")
-		execCmd("ip", "-4", "route", "del", "0.0.0.0/0", "dev", interfaceName, "table", "51820")
-		execCmd("wg", "set", interfaceName, "fwmark", "0")
-		execCmd("ip", "link", "delete", interfaceName)
-		return fmt.Errorf("add suppress_prefixlength rule: %w", err)
+	if _, err := execCmd("wg-quick", "up", interfaceName); err != nil {
+		return fmt.Errorf("wg-quick up: %w", err)
 	}
 
 	m.state.mu.Lock()
@@ -189,20 +141,10 @@ func (m *Manager) Up() error {
 
 // Down brings down the WireGuard interface and cleans up routes/rules.
 func (m *Manager) Down() error {
-	m.logger.Info("bringing down WireGuard interface", "interface", interfaceName)
+	m.logger.Info("bringing down WireGuard interface with wg-quick", "interface", interfaceName)
 
-	// Clean up routing rules and routes — best effort, don't fail on clean
-		execCmd("ip", "-4", "rule", "del", "table", "main", "suppress_prefixlength", "0")
-		execCmd("ip", "-4", "rule", "del", "not", "fwmark", "51820", "table", "51820")
-	execCmd("ip", "-4", "route", "del", "0.0.0.0/0", "dev", interfaceName, "table", "51820")
-
-	// Clear fwmark
-	execCmd("wg", "set", interfaceName, "fwmark", "0")
-
-	// Delete the interface
-	if _, err := execCmd("ip", "link", "delete", interfaceName); err != nil {
-		m.logger.Warn("ip link delete failed (interface may already be down)",
-			"error", err)
+	if _, err := execCmd("wg-quick", "down", interfaceName); err != nil {
+		m.logger.Warn("wg-quick down failed (interface may already be down)", "error", err)
 	}
 
 	m.state.mu.Lock()

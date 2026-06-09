@@ -31,11 +31,13 @@ services:
       PIA_ENABLE_PORT_FORWARDING: "${PIA_ENABLE_PORT_FORWARDING:-true}"
       PIA_DNS: "${PIA_DNS:-true}"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
-      API_PORT: "${PIA_API_PORT:-8080}"
+      API_PORT: "${PIA_API_PORT:-8090}"
+
+      DEBUG: "${DEBUG:-0}"
     restart: on-failure:3
     
     ports:
-      - "${QB_WEBUI_PORT:-8081}:8090"       # qBittorrent Web UI → host :8081
+      - "${QB_WEBUI_PORT:-8085}:8085"       # qBittorrent Web UI → host :8090
 
   # ── Consumer: qBittorrent ───────────────────────────────────────────
   # Shares the pia-wg network namespace so all traffic goes through the
@@ -55,8 +57,9 @@ services:
     environment:
       PUID: "${PUID:-1000}"
       PGID: "${PGID:-1000}"
-      WEBUI_PORT: 8090                      # Avoid conflict with pia-wg API on :8080
-      TZ: "${TZ:-UTC}"
-      PIA_API_URL: "${PIA_API_URL:-http://127.0.0.1:8080}"
+      WEBUI_PORT: 8085
+      TZ: "${TZ:-GMT-5}"
+      PIA_API_URL: "${PIA_API_URL:-http://127.0.0.1:8090}"
       CLIENT_NAME: "${CLIENT_NAME:-qbittorrent}"
-    restart: unless-stopped
+      UMASK: '002'
+    restart: on-failure:3

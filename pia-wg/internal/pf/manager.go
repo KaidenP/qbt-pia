@@ -16,8 +16,8 @@ const (
 
 // PortAssignment represents a port assigned to a client.
 type PortAssignment struct {
-	Port    int    `json:"port"`
-	Owner   string `json:"owner"`
+	Port  int    `json:"port"`
+	Owner string `json:"owner"`
 }
 
 // PIAAPI defines the interface for PIA port forwarding API calls.
@@ -42,9 +42,9 @@ type Manager struct {
 // NewManager creates a new port forwarding manager.
 func NewManager(api PIAAPI, logger *slog.Logger) *Manager {
 	return &Manager{
-		ports:   make(map[string]*PortAssignment),
-		api:     api,
-		logger:  logger.With("component", "pf-manager"),
+		ports:  make(map[string]*PortAssignment),
+		api:    api,
+		logger: logger.With("component", "pf-manager"),
 	}
 }
 
@@ -83,17 +83,17 @@ func (m *Manager) AcquirePort(client string, token string) (*PortAssignment, err
 	}
 
 	// Return the first existing port for a new client (port reuse)
-	for _, assignment := range m.ports {
-		newAssignment := &PortAssignment{
-			Port:  assignment.Port,
-			Owner: client,
-		}
-		m.ports[client] = newAssignment
-		m.mu.Unlock()
-		m.logger.Info("assigned existing port to new client",
-			"client", client, "port", newAssignment.Port)
-		return newAssignment, nil
-	}
+	// for _, assignment := range m.ports {
+	// 	newAssignment := &PortAssignment{
+	// 		Port:  assignment.Port,
+	// 		Owner: client,
+	// 	}
+	// 	m.ports[client] = newAssignment
+	// 	m.mu.Unlock()
+	// 	m.logger.Info("assigned existing port to new client",
+	// 		"client", client, "port", newAssignment.Port)
+	// 	return newAssignment, nil
+	// }
 
 	m.mu.Unlock()
 	return m.newPortAssignment(client, token)

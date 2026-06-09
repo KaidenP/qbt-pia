@@ -169,7 +169,18 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Step 8: Bring up the WireGuard interface
+	// Step 8: Install kill switch BEFORE bringing up WireGuard
+	// (matches the proven pia-old order — ensures the WG endpoint is
+	// whitelisted before the initial handshake, so conntrack tracks it)
+	fwManager := firewall.NewManager(logger)
+	fwManager.SetWGEndpoint(selectedRegion.WGIP, wgResponse.ServerPort)
+	if err := fwManager.Install(); err != nil {
+		logger.Error("failed to install kill switch", "error", err)
+		os.Exit(1)
+	}
+	logger.Info("kill switch installed")
+
+	// Step 9: Bring up the WireGuard interface
 	if err := vpnManager.Up(); err != nil {
 		logger.Error("failed to bring up WireGuard", "error", err)
 		os.Exit(1)
@@ -183,15 +194,6 @@ func main() {
 		vpnManager.SetPublicIP(publicIP)
 		logger.Info("VPN public IP", "ip", publicIP)
 	}
-
-	// Step 9: Install kill switch
-	fwManager := firewall.NewManager(logger)
-	fwManager.SetWGEndpoint(selectedRegion.WGIP, wgResponse.ServerPort)
-	if err := fwManager.Install(); err != nil {
-		logger.Error("failed to install kill switch", "error", err)
-		os.Exit(1)
-	}
-	logger.Info("kill switch installed")
 
 	// Step 10: Initialize port forwarding
 	var pfManager *pf.Manager
@@ -271,7 +273,7 @@ func loadConfig(logger *slog.Logger) *config {
 		EnablePortForwarding: envBool("PIA_ENABLE_PORT_FORWARDING", true),
 		PIADNS:               envBool("PIA_DNS", true),
 		LogLevel:             envString("LOG_LEVEL", "info"),
-		APIPort:              envString("API_PORT", "8080"),
+		APIPort:              envString("API_PORT", "8090"),
 	}
 
 	logger.Info("configuration loaded",
@@ -454,92 +456,13 @@ type recoveryAdapterType struct {
 	logger     *slog.Logger
 }
 
-func (r *recoveryAdapterType) Recover(ctx context.Context) error {
-	r.logger.Warn("starting VPN recovery sequence")
-	token := r.token.Get()
-
-	// 1. Tear down existing connection
-	r.logger.Info("tearing down existing connection")
-	_ = r.fwManager.Flush()
-	_ = r.vpnManager.Down()
-
-	// 2. Re-generate WireGuard keys
-	privKey, pubKey, err := r.vpnManager.GenerateKeys()
-	if err != nil {
-		return fmt.Errorf("recovery: generate keys: %w", err)
+func (r *recoveryAdapterType) Recover(_ context.Context) error {
+	if os.Getenv("DEBUG") == "1" {
+		r.logger.Warn("VPN health check failed, would exit for Docker restart (skipped: DEBUG=1)")
+		return fmt.Errorf("simulated recovery exit suppressed by DEBUG=1")
 	}
-
-	// 3. Re-register WireGuard peer
-	var wgResp *pia.WireGuardResponse
-	if r.dipToken != "" {
-		wgResp, err = r.piaClient.RegisterWireGuardDIP(
-			r.dipToken, pubKey, r.cfgRegion.WGIP, r.cfgRegion.WGHostname,
-		)
-	} else {
-		wgResp, err = r.piaClient.RegisterWireGuard(
-			token, pubKey, r.cfgRegion.WGIP, r.cfgRegion.WGHostname,
-		)
-	}
-	if err != nil {
-		// For non-DIP: try re-authenticating if the token might have expired
-		if r.dipToken == "" {
-			r.logger.Info("re-registration failed, attempting re-authentication")
-			newToken, authErr := r.piaClient.GetToken(
-				os.Getenv("PIA_USERNAME"),
-				os.Getenv("PIA_PASSWORD"),
-			)
-			if authErr != nil {
-				return fmt.Errorf("recovery: re-auth failed (original: %w, auth: %w)", err, authErr)
-			}
-			r.token.Set(newToken)
-			token = newToken
-
-			wgResp, err = r.piaClient.RegisterWireGuard(
-				token, pubKey, r.cfgRegion.WGIP, r.cfgRegion.WGHostname,
-			)
-			if err != nil {
-				return fmt.Errorf("recovery: re-register after re-auth: %w", err)
-			}
-		} else {
-			return fmt.Errorf("recovery: DIP re-register failed: %w", err)
-		}
-	}
-
-	// 4. Rebuild config
-	if err := r.vpnManager.WriteConfig(
-		wgResp.PeerIP, privKey, wgResp.ServerKey,
-		r.cfgRegion.WGIP, wgResp.ServerPort,
-	); err != nil {
-		return fmt.Errorf("recovery: write config: %w", err)
-	}
-
-	// 5. Bring interface up
-	if err := r.vpnManager.Up(); err != nil {
-		return fmt.Errorf("recovery: wg-quick up: %w", err)
-	}
-
-	// 6. Reinstall kill switch
-	r.fwManager.SetWGEndpoint(r.cfgRegion.WGIP, wgResp.ServerPort)
-	if err := r.fwManager.Install(); err != nil {
-		return fmt.Errorf("recovery: install firewall: %w", err)
-	}
-
-	// 7. Update public IP
-	if ip, err := r.vpnManager.GetPublicIP(); err == nil {
-		r.vpnManager.SetPublicIP(ip)
-	}
-
-	// 8. Re-bind ports if PF manager is active
-	if r.pfManager != nil {
-		r.pfManager.SetPFGateway(r.cfgRegion.WGIP, r.cfgRegion.WGHostname)
-		if r.pfManager.HasActivePorts() {
-			if err := r.pfManager.RenewAll(); err != nil {
-				r.logger.Warn("recovery: port renewal failed, will retry", "error", err)
-			}
-		}
-	}
-
-	r.logger.Info("VPN recovery completed")
+	r.logger.Warn("VPN health check failed, exiting for Docker restart")
+	os.Exit(0)
 	return nil
 }
 
